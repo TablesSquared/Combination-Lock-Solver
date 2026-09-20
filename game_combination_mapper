@@ -1,22 +1,23 @@
+import ctypes
 import json
+import math
 import os
 import sys
 import time
 import threading
+from ctypes import wintypes as wt
+from time import perf_counter
 
 from PySide6.QtCore import Qt, QPoint, Signal, QObject
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QWidget, QPushButton, QLabel, QLineEdit, QSpinBox,
-    QDoubleSpinBox, QVBoxLayout, QHBoxLayout, QListWidget, QMessageBox,
-    QCheckBox, QGroupBox, QFileDialog
+    QVBoxLayout, QHBoxLayout, QListWidget, QMessageBox, QCheckBox,
+    QGroupBox, QFileDialog, QScrollArea
 )
-
-import pyautogui
-pyautogui.PAUSE = 0
 from pynput import keyboard
 
-# pip install pyautogui pynput PySide6
+# pip install PySide6-Essentials pynput   (Windows only)
 
 BASE_DIR = os.path.dirname(
     sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
@@ -25,23 +26,107 @@ CHECKPOINT = os.path.join(BASE_DIR, "checkpoint.json")
 LAYOUT = os.path.join(BASE_DIR, "layout.json")
 
 RED = QColor(220, 40, 40, 180)
-EXTRA = {
-    "confirm": ("OK", QColor(40, 160, 60, 180)),
-    "reset": ("R", QColor(220, 140, 20, 180)),
-    "watch": ("W", QColor(40, 100, 220, 180)),
-}
-DEFAULT_POS = {
-    str(d): (100 + ((d - 1) % 3) * 60, 100 + ((d - 1) // 3) * 60) for d in range(1, 10)
-}
+EXTRA = {"confirm": ("OK", QColor(40, 160, 60, 180)),
+         "reset": ("R", QColor(220, 140, 20, 180)),
+         "watch": ("W", QColor(40, 100, 220, 180))}
+DEFAULT_POS = {str(d): (100 + ((d - 1) % 3) * 60, 100 + ((d - 1) // 3) * 60) for d in range(1, 10)}
 DEFAULT_POS.update({"confirm": (100, 290), "reset": (160, 290), "watch": (220, 290)})
 
+# ---------------- native layer ----------------
+user32 = ctypes.WinDLL("user32")
+gdi32 = ctypes.WinDLL("gdi32")
+winmm = ctypes.WinDLL("winmm")
 
-def index_to_code(i, n):
-    out = []
-    for _ in range(n):
-        i, r = divmod(i, 9)
-        out.append(str(r + 1))
-    return "".join(reversed(out))
+user32.SendInput.argtypes = (wt.UINT, ctypes.c_void_p, ctypes.c_int)
+user32.SendInput.restype = wt.UINT
+user32.GetCursorPos.argtypes = (ctypes.POINTER(wt.POINT),)
+user32.GetWindowRect.argtypes = (wt.HWND, ctypes.POINTER(wt.RECT))
+user32.GetDC.argtypes = (wt.HWND,)
+user32.GetDC.restype = wt.HDC
+user32.ReleaseDC.argtypes = (wt.HWND, wt.HDC)
+gdi32.GetPixel.argtypes = (wt.HDC, ctypes.c_int, ctypes.c_int)
+gdi32.GetPixel.restype = wt.DWORD
+
+MOVE, LDOWN, LUP, ABS, VDESK = 0x0001, 0x0002, 0x0004, 0x8000, 0x4000
+STOPPED, OK, HIT = 0, 1, 2
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD),
+                ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class INPUT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT)]
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wt.DWORD), ("u", _U)]
+
+
+ISZ = ctypes.sizeof(INPUT)
+
+
+class FailSafe(Exception):
+    pass
+
+
+def _norm(x, y):
+    vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+    vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+    return -((-(x - vx) * 65536) // vw), -((-(y - vy) * 65536) // vh)
+
+
+def move_bytes(x, y):
+    nx, ny = _norm(x, y)
+    i = INPUT()
+    i.type = 0
+    i.mi.dwFlags = MOVE | ABS | VDESK
+    i.mi.dx, i.mi.dy = nx, ny
+    return bytes(i)
+
+
+def _flag_bytes(flag):
+    i = INPUT()
+    i.type = 0
+    i.mi.dwFlags = flag
+    return bytes(i)
+
+
+DOWN_EV = _flag_bytes(LDOWN)
+UP_EV = _flag_bytes(LUP)
+
+
+def pixel(hdc, x, y):
+    c = gdi32.GetPixel(hdc, x, y)
+    return c & 255, (c >> 8) & 255, (c >> 16) & 255
+
+
+def phys_rect(widget):
+    r = wt.RECT()
+    user32.GetWindowRect(int(widget.winId()), ctypes.byref(r))
+    return r.left, r.top, r.right, r.bottom
+
+
+def phys_center(widget):
+    l, t, r, b = phys_rect(widget)
+    return (l + r) // 2, (t + b) // 2
+
+
+def wait(s):
+    if s <= 0:
+        return
+    end = perf_counter() + s
+    if s > 0.002:
+        time.sleep(s - 0.002)
+    while perf_counter() < end:
+        pass
+
+
+def code_index(code):
+    i = 0
+    for ch in code:
+        i = i * 9 + int(ch) - 1
+    return i
 
 
 def fmt_eta(s):
@@ -89,141 +174,217 @@ class WorkerSignals(QObject):
     failed = Signal(str)
     finished = Signal()
     stopped = Signal()
+    log = Signal(str)
 
 
 class BruteWorker(threading.Thread):
+    """Strict cycle per attempt: reset (N tries) -> combination -> confirm -> scan.
+    A fixed step_delay is enforced between every stage; digit_delay between digits."""
+
     def __init__(self, cfg, signals):
         super().__init__(daemon=True)
         self.cfg = cfg
         self.signals = signals
-        self.delay = max(0.0, cfg["delay_ms"] / 1000.0)
-        self.stop_event = threading.Event()
+        self.digit_delay = max(0.0, cfg["digit_delay_ms"] / 1000.0)
+        self.step_delay = max(0.0, cfg["step_delay_ms"] / 1000.0)
+        self.move_settle = max(0.0, cfg["move_settle_ms"] / 1000.0)
+        self.press = max(0.0, cfg["press_ms"] / 1000.0)
+        self.reset_retries = max(1, cfg["reset_retries"])
+        self.debug_code = cfg.get("debug_code")
+        self.stopping = False
+        self.send = user32.SendInput
+        self.pt = wt.POINT()
+        self.hdc = None
+        self.events = [cfg["coords"][str(d)] for d in range(1, 10)]  # index 0 = button "1"
+        self.confirm_xy = cfg["confirm"]
+        self.reset_xy = cfg["reset"]
+        w = cfg["watch"]
+        self.watch = w
+        if w:
+            self.wx, self.wy = w["xy"]
+            self.base = tuple(w["baseline"])
+            self.tol = w["tol"]
+            self.settle = w["settle"] / 1000.0
 
     def stop(self):
-        self.stop_event.set()
+        self.stopping = True
 
-    def click(self, xy):
-        pyautogui.click(xy[0], xy[1])
-        if self.delay:
-            time.sleep(self.delay)
-
-    def click_code(self, code):
-        for d in code:
-            if self.stop_event.is_set():
-                return False
-            self.click(self.cfg["coords"][d])
-        return True
-
-    def color_changed(self):
-        w = self.cfg["watch"]
-        cur = pyautogui.pixel(w["xy"][0], w["xy"][1])
-        return max(abs(a - b) for a, b in zip(cur, w["baseline"])) > w["tol"]
+    def changed(self):
+        c = pixel(self.hdc, self.wx, self.wy)
+        b, t = self.base, self.tol
+        return abs(c[0] - b[0]) > t or abs(c[1] - b[1]) > t or abs(c[2] - b[2]) > t
 
     def hit(self):
-        w = self.cfg["watch"]
-        if not w:
-            return False
-        if w["settle"]:
-            time.sleep(w["settle"] / 1000.0)
-        if not self.color_changed():
-            return False
-        time.sleep(0.1)
-        return self.color_changed()
+        wait(self.settle)
+        if self.changed():
+            wait(0.1)
+            return self.changed()
+        return False
 
-    def attempt(self, code):
-        if not self.click_code(code):
-            return "stopped"
-        if self.cfg["confirm"]:
-            self.click(self.cfg["confirm"])
-        if self.hit():
-            return "hit"
-        if self.cfg["reset"]:
-            self.click(self.cfg["reset"])
-        return "ok"
+    def glide_to(self, x, y):
+        """Move the cursor to (x, y) in several eased steps instead of an instant jump."""
+        user32.GetCursorPos(self.pt)
+        x0, y0 = self.pt.x, self.pt.y
+        dist = math.hypot(x - x0, y - y0)
+        if dist < 2:
+            self.send(1, move_bytes(x, y), ISZ)
+            return
+        steps = max(6, min(22, int(dist / 22)))
+        dur = min(0.11, 0.02 + dist / 3500)
+        step_wait = dur / steps
+        for i in range(1, steps + 1):
+            e = 1 - (1 - i / steps) ** 3  # ease-out cubic
+            self.send(1, move_bytes(round(x0 + (x - x0) * e), round(y0 + (y - y0) * e)), ISZ)
+            wait(step_wait)
+
+    def click(self, xy, label=""):
+        t = perf_counter()
+        x, y = xy
+        self.glide_to(x, y)
+        wait(self.move_settle)
+        self.send(1, DOWN_EV, ISZ)   # 1 WM_LBUTTONDOWN
+        wait(self.press)
+        self.send(1, UP_EV, ISZ)     # 1 WM_LBUTTONUP
+        if self.debug_code:
+            self.signals.log.emit(
+                f"{label}: glide+settle {self.move_settle * 1000:.0f}ms, "
+                f"1 down+1 up, total {(perf_counter() - t) * 1000:.0f}ms")
+
+    def attempt(self, digits):
+        user32.GetCursorPos(self.pt)
+        if self.pt.x == 0 and self.pt.y == 0:
+            raise FailSafe
+
+        if self.reset_xy:
+            for i in range(self.reset_retries):
+                if self.stopping:
+                    return STOPPED
+                self.click(self.reset_xy, f"reset #{i + 1}")
+                wait(self.step_delay)
+
+        for x in digits:
+            if self.stopping:
+                return STOPPED
+            self.click(self.events[x], f"digit {x + 1}")
+            wait(self.digit_delay)
+        wait(self.step_delay)
+
+        if self.confirm_xy:
+            self.click(self.confirm_xy, "confirm")
+            wait(self.step_delay)
+
+        if self.watch and self.hit():
+            return HIT
+
+        wait(self.step_delay)
+        return OK
 
     def run(self):
+        winmm.timeBeginPeriod(1)
         try:
             self._run()
-        except pyautogui.FailSafeException:
+        except FailSafe:
             self.signals.stopped.emit()
         except Exception as e:
             self.signals.failed.emit(f"{type(e).__name__}: {e}")
+        finally:
+            winmm.timeEndPeriod(1)
+            if self.hdc:
+                user32.ReleaseDC(None, self.hdc)
 
     def _run(self):
         c = self.cfg
         n = c["digits"]
         total = 9 ** n
 
+        if self.debug_code:
+            if self.watch:
+                self.hdc = user32.GetDC(None)
+            self.signals.log.emit(f"--- test cycle: code {self.debug_code} ---")
+            res = self.attempt([int(ch) - 1 for ch in self.debug_code])
+            outcome = {STOPPED: "STOPPED", OK: "OK (no pixel change / no watch)", HIT: "HIT (pixel changed)"}[res]
+            self.signals.log.emit(f"Result: {outcome}")
+            self.signals.finished.emit()
+            return
+
         for s in range(c["countdown"], 0, -1):
             self.signals.countdown.emit(s)
             for _ in range(10):
-                if self.stop_event.is_set():
+                if self.stopping:
                     self.signals.stopped.emit()
                     return
                 time.sleep(0.1)
-        if self.stop_event.is_set():
+        if self.stopping:
             self.signals.stopped.emit()
             return
 
-        if c["reset"]:
-            self.click(c["reset"])
+        if self.watch:
+            self.hdc = user32.GetDC(None)
 
-        t0 = time.time()
+        emit = self.signals.progress.emit
+        t0 = perf_counter()
         session = 0
-        last_emit = 0.0
-        last_save = 0.0
-        seen = set()
-        custom_done = c["skip_custom"]
+        last_emit = last_save = 0.0
+        skip = set()
 
-        def report(done, code, force=False):
-            nonlocal last_emit
-            now = time.time()
-            if force or now - last_emit >= 0.25:
-                last_emit = now
-                rate = session / max(now - t0, 1e-9)
-                self.signals.progress.emit(done, total, code, rate)
-
-        def save(idx, force=False):
-            nonlocal last_save
-            now = time.time()
-            if force or now - last_save >= 2.0:
-                last_save = now
-                save_checkpoint(n, idx, custom_done)
-
-        if not custom_done:
-            save(0, force=True)
+        if not c["skip_custom"]:
+            save_checkpoint(n, 0, False)
+            seen = set()
             for code in c["custom"]:
                 if code in seen:
                     continue
                 seen.add(code)
-                r = self.attempt(code)
-                if r == "stopped":
+                res = self.attempt([int(ch) - 1 for ch in code])
+                if res == STOPPED:
                     self.signals.stopped.emit()
                     return
                 session += 1
-                report(session, code, force=(r == "hit"))
-                if r == "hit":
+                now = perf_counter()
+                if res == HIT or now - last_emit >= 0.25:
+                    last_emit = now
+                    emit(session, total, code, session / max(now - t0, 1e-9))
+                if res == HIT:
                     self.signals.found.emit(code)
                     return
-            custom_done = True
+            skip = {code_index(x) for x in seen}
 
-        for idx in range(c["start_index"], total):
-            code = index_to_code(idx, n)
-            if code in seen:
-                continue
-            r = self.attempt(code)
-            if r == "stopped":
-                save(idx, force=True)
-                self.signals.stopped.emit()
-                return
-            session += 1
-            if r == "hit":
-                save(idx, force=True)
-                report(idx + 1, code, force=True)
-                self.signals.found.emit(code)
-                return
-            report(idx + 1, code)
-            save(idx + 1)
+        idx = c["start_index"]
+        r = idx
+        d = []
+        for _ in range(n):
+            r, m = divmod(r, 9)
+            d.append(m)
+        d.reverse()
+
+        while idx < total:
+            if idx not in skip:
+                res = self.attempt(d)
+                if res == STOPPED:
+                    save_checkpoint(n, idx, True)
+                    self.signals.stopped.emit()
+                    return
+                session += 1
+                now = perf_counter()
+                code = "".join(str(x + 1) for x in d)
+                if res == HIT:
+                    save_checkpoint(n, idx, True)
+                    emit(idx + 1, total, code, session / max(now - t0, 1e-9))
+                    self.signals.found.emit(code)
+                    return
+                if now - last_emit >= 0.25:
+                    last_emit = now
+                    emit(idx + 1, total, code, session / max(now - t0, 1e-9))
+                if now - last_save >= 2.0:
+                    last_save = now
+                    save_checkpoint(n, idx + 1, True)
+            idx += 1
+            i = n - 1
+            while i >= 0:
+                if d[i] < 8:
+                    d[i] += 1
+                    break
+                d[i] = 0
+                i -= 1
 
         clear_checkpoint()
         self.signals.finished.emit()
@@ -234,11 +395,7 @@ class Overlay(QWidget):
         super().__init__()
         self.label = str(label)
         self.color = color
-        self.setWindowFlags(
-            Qt.FramelessWindowHint |
-            Qt.WindowStaysOnTopHint |
-            Qt.Tool
-        )
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.resize(42, 42)
         self.drag_offset = QPoint()
@@ -268,10 +425,12 @@ class MainWindow(QWidget):
 
     def __init__(self):
         super().__init__()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         self.setWindowTitle("Game Combination Mapper")
         self.overlays = {}
         self.worker = None
         self.baseline = None
+        self.debug_mode = False
         self.signals = WorkerSignals()
         self.signals.progress.connect(self.on_progress)
         self.signals.countdown.connect(self.on_countdown)
@@ -279,9 +438,9 @@ class MainWindow(QWidget):
         self.signals.failed.connect(self.on_failed)
         self.signals.finished.connect(self.on_finished)
         self.signals.stopped.connect(self.on_stopped)
+        self.signals.log.connect(self.on_log)
 
         self.build_ui()
-
         if os.path.exists(LAYOUT):
             self.load_layout(quiet=True)
 
@@ -294,20 +453,37 @@ class MainWindow(QWidget):
         })
         self.hotkeys.start()
 
-    def build_ui(self):
-        root = QVBoxLayout(self)
+    def add_spin(self, layout, label, lo, hi, value):
+        row = QHBoxLayout()
+        row.addWidget(QLabel(label))
+        box = QSpinBox()
+        box.setRange(lo, hi)
+        box.setValue(value)
+        row.addWidget(box)
+        layout.addLayout(row)
+        return box
 
-        info = QLabel(
-            "Map the game's 1–9 buttons by placing the numbered dots over them. "
-            "Then choose a code length and optionally add custom codes."
-        )
+    def build_ui(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+
+        root = QVBoxLayout(content)
+        root.setSpacing(6)
+        root.setContentsMargins(8, 8, 8, 8)
+
+        info = QLabel("Map the game's 1-9 buttons. Then set a code length and optional custom codes.")
         info.setWordWrap(True)
         root.addWidget(info)
 
-        # Button mapping
         map_box = QGroupBox("Button mapping")
         map_layout = QVBoxLayout(map_box)
-
         row = QHBoxLayout()
         self.map_button = QPushButton("Show / reset overlays")
         self.map_button.clicked.connect(self.show_overlays)
@@ -326,20 +502,16 @@ class MainWindow(QWidget):
         row2.addWidget(load_btn)
         map_layout.addLayout(row2)
 
-        self.use_confirm = QCheckBox("Confirm button (OK dot, clicked after each code)")
-        self.use_reset = QCheckBox("Reset button (R dot, clicked after each code)")
+        self.use_confirm = QCheckBox("Confirm button (OK dot)")
+        self.use_reset = QCheckBox("Reset button before each attempt (R dot)")
         map_layout.addWidget(self.use_confirm)
         map_layout.addWidget(self.use_reset)
-
         root.addWidget(map_box)
 
-        # Success detection
         det_box = QGroupBox("Success detection")
         det_layout = QVBoxLayout(det_box)
-
         self.use_watch = QCheckBox("Stop when watched pixel changes (W dot)")
         det_layout.addWidget(self.use_watch)
-
         base_row = QHBoxLayout()
         cap_btn = QPushButton("Capture baseline")
         cap_btn.clicked.connect(self.capture_baseline)
@@ -347,9 +519,8 @@ class MainWindow(QWidget):
         self.baseline_label = QLabel("Baseline: not set")
         base_row.addWidget(self.baseline_label)
         det_layout.addLayout(base_row)
-
         tol_row = QHBoxLayout()
-        tol_row.addWidget(QLabel("Tolerance (0–255):"))
+        tol_row.addWidget(QLabel("Tolerance:"))
         self.tol = QSpinBox()
         self.tol.setRange(0, 255)
         self.tol.setValue(30)
@@ -360,21 +531,14 @@ class MainWindow(QWidget):
         self.settle.setValue(30)
         tol_row.addWidget(self.settle)
         det_layout.addLayout(tol_row)
-
         root.addWidget(det_box)
 
-        self.extra_boxes = {
-            "confirm": self.use_confirm,
-            "reset": self.use_reset,
-            "watch": self.use_watch,
-        }
+        self.extra_boxes = {"confirm": self.use_confirm, "reset": self.use_reset, "watch": self.use_watch}
         for cb in self.extra_boxes.values():
             cb.toggled.connect(self.sync_extras)
 
-        # Settings
-        cfg = QGroupBox("Brute-force settings")
+        cfg = QGroupBox("Cycle settings (reset -> combo -> confirm -> scan)")
         cfg_layout = QVBoxLayout(cfg)
-
         length_row = QHBoxLayout()
         length_row.addWidget(QLabel("Combination length:"))
         self.length = QSpinBox()
@@ -384,68 +548,61 @@ class MainWindow(QWidget):
         length_row.addWidget(self.length)
         cfg_layout.addLayout(length_row)
 
-        speed_row = QHBoxLayout()
-        speed_row.addWidget(QLabel("Delay between button inputs (ms):"))
-        self.delay = QDoubleSpinBox()
-        self.delay.setRange(0, 5000)
-        self.delay.setDecimals(1)
-        self.delay.setValue(50)
-        speed_row.addWidget(self.delay)
-        cfg_layout.addLayout(speed_row)
-
-        cd_row = QHBoxLayout()
-        cd_row.addWidget(QLabel("Start countdown (s):"))
-        self.countdown = QSpinBox()
-        self.countdown.setRange(0, 60)
-        self.countdown.setValue(3)
-        cd_row.addWidget(self.countdown)
-        cfg_layout.addLayout(cd_row)
-
+        self.digit_delay = self.add_spin(cfg_layout, "Delay between digits (ms):", 0, 60000, 100)
+        self.step_delay = self.add_spin(cfg_layout, "Delay between stages (ms):", 0, 60000, 100)
+        self.move_settle = self.add_spin(cfg_layout, "Move settle before click (ms):", 0, 1000, 50)
+        self.press = self.add_spin(cfg_layout, "Click hold time (ms):", 0, 1000, 30)
+        self.reset_retries = self.add_spin(cfg_layout, "Reset press attempts:", 1, 10, 1)
+        self.countdown = self.add_spin(cfg_layout, "Start countdown (s):", 0, 60, 3)
         root.addWidget(cfg)
 
-        # Custom combinations
         custom_box = QGroupBox("Custom combinations (optional)")
         custom_layout = QVBoxLayout(custom_box)
-
-        self.use_custom = QCheckBox("Test custom combinations first (unchecked = pure brute force)")
+        self.use_custom = QCheckBox("Test custom combinations first")
         self.use_custom.setChecked(True)
         custom_layout.addWidget(self.use_custom)
-
         add_row = QHBoxLayout()
         self.custom_input = QLineEdit()
         self.custom_input.setPlaceholderText("e.g. 12345678")
         add_row.addWidget(self.custom_input)
-
         add_btn = QPushButton("Add")
         add_btn.clicked.connect(self.add_code)
         add_row.addWidget(add_btn)
-
         import_btn = QPushButton("Import .txt")
         import_btn.clicked.connect(self.import_codes)
         add_row.addWidget(import_btn)
         custom_layout.addLayout(add_row)
-
         self.custom_list = QListWidget()
+        self.custom_list.setMaximumHeight(90)
         custom_layout.addWidget(self.custom_list)
-
         remove_btn = QPushButton("Remove selected")
         remove_btn.clicked.connect(self.remove_code)
         custom_layout.addWidget(remove_btn)
-
         root.addWidget(custom_box)
 
-        # Progress
+        debug_box = QGroupBox("Debug — run one cycle")
+        debug_layout = QVBoxLayout(debug_box)
+        drow = QHBoxLayout()
+        self.debug_input = QLineEdit()
+        self.debug_input.setPlaceholderText("test code, e.g. 12345678")
+        drow.addWidget(self.debug_input)
+        debug_btn = QPushButton("Run test cycle")
+        debug_btn.clicked.connect(self.run_debug)
+        drow.addWidget(debug_btn)
+        debug_layout.addLayout(drow)
+        self.debug_log = QListWidget()
+        self.debug_log.setMaximumHeight(70)
+        debug_layout.addWidget(self.debug_log)
+        root.addWidget(debug_box)
+
         stats = QGroupBox("Progress")
         stats_layout = QVBoxLayout(stats)
         self.progress_label = QLabel("Tested: 0")
         self.current_label = QLabel("Current: —")
         self.rate_label = QLabel("Speed: — | ETA: —")
         self.total_label = QLabel("Search space: —")
-        stats_layout.addWidget(self.progress_label)
-        stats_layout.addWidget(self.current_label)
-        stats_layout.addWidget(self.rate_label)
-        stats_layout.addWidget(self.total_label)
-
+        for w in (self.progress_label, self.current_label, self.rate_label, self.total_label):
+            stats_layout.addWidget(w)
         cp_row = QHBoxLayout()
         self.resume_box = QCheckBox("Resume from checkpoint")
         self.resume_box.setChecked(True)
@@ -456,31 +613,27 @@ class MainWindow(QWidget):
         stats_layout.addLayout(cp_row)
         self.cp_label = QLabel("Checkpoint: none")
         stats_layout.addWidget(self.cp_label)
-
         root.addWidget(stats)
 
         controls = QHBoxLayout()
         self.start_btn = QPushButton("Run (F6)")
         self.start_btn.clicked.connect(self.start)
         controls.addWidget(self.start_btn)
-
         self.stop_btn = QPushButton("Stop (F7)")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop)
         controls.addWidget(self.stop_btn)
-
         self.kill_btn = QPushButton("Kill (F8)")
         self.kill_btn.clicked.connect(lambda: os._exit(0))
         controls.addWidget(self.kill_btn)
-
         root.addWidget(QLabel("Hotkeys: F6 run | F7 stop | F8 kill"))
         root.addLayout(controls)
 
         self.setMinimumWidth(480)
+        self.resize(480, 640)
         self.update_total()
         self.refresh_checkpoint_label()
 
-    # ---------- helpers ----------
     def update_total(self):
         n = self.length.value()
         self.total_label.setText(f"Search space: {9 ** n:,} unique codes")
@@ -489,9 +642,7 @@ class MainWindow(QWidget):
         cp = load_checkpoint()
         if cp:
             length = cp.get("length", 0)
-            self.cp_label.setText(
-                f"Checkpoint: {cp.get('index', 0):,} / {9 ** length:,} (length {length})"
-            )
+            self.cp_label.setText(f"Checkpoint: {cp.get('index', 0):,} / {9 ** length:,} (length {length})")
         else:
             self.cp_label.setText("Checkpoint: none")
 
@@ -502,26 +653,19 @@ class MainWindow(QWidget):
         self.refresh_checkpoint_label()
 
     def update_baseline_label(self):
-        if self.baseline:
-            self.baseline_label.setText(f"Baseline: {tuple(self.baseline)}")
-        else:
-            self.baseline_label.setText("Baseline: not set")
+        self.baseline_label.setText(f"Baseline: {tuple(self.baseline)}" if self.baseline else "Baseline: not set")
 
-    # ---------- overlays ----------
     def required_keys(self):
-        keys = [str(d) for d in range(1, 10)]
-        keys += [k for k, cb in self.extra_boxes.items() if cb.isChecked()]
-        return keys
+        return [str(d) for d in range(1, 10)] + [k for k, cb in self.extra_boxes.items() if cb.isChecked()]
 
     def make_overlay(self, key, center=None):
         if key in self.overlays:
             self.overlays[key].close()
         label, color = EXTRA.get(key, (key, RED))
         ov = Overlay(label, color)
+        ov.move(*(center if center else DEFAULT_POS[key]))
         if center:
             ov.move(center[0] - 20, center[1] - 20)
-        else:
-            ov.move(*DEFAULT_POS[key])
         ov.show()
         self.overlays[key] = ov
 
@@ -547,18 +691,14 @@ class MainWindow(QWidget):
                 self.overlays.pop(key).close()
 
     def get_coords(self):
-        coords = {}
-        for key, ov in self.overlays.items():
-            c = ov.geometry().center()
-            coords[key] = (c.x(), c.y())
-        return coords
+        return {k: phys_center(ov) for k, ov in self.overlays.items()}
 
-    # ---------- layout ----------
     def save_layout(self):
         if not self.overlays:
             QMessageBox.warning(self, "Nothing to save", "Show the overlays and position them first.")
             return
-        data = {"points": {k: list(v) for k, v in self.get_coords().items()}}
+        pts = {k: [ov.geometry().center().x(), ov.geometry().center().y()] for k, ov in self.overlays.items()}
+        data = {"points": pts}
         if self.baseline:
             data["baseline"] = list(self.baseline)
         with open(LAYOUT, "w") as f:
@@ -585,36 +725,30 @@ class MainWindow(QWidget):
         self.baseline = tuple(b) if b else None
         self.update_baseline_label()
 
-    # ---------- success detection ----------
     def capture_baseline(self):
         ov = self.overlays.get("watch")
         if not ov:
-            QMessageBox.warning(
-                self, "No watch dot",
-                "Enable 'Stop when watched pixel changes' and place the W dot over the indicator."
-            )
+            QMessageBox.warning(self, "No watch dot", "Enable the watch toggle and place the W dot first.")
             return
-        c = ov.geometry().center()
+        x, y = phys_center(ov)
         ov.hide()
         QApplication.processEvents()
         time.sleep(0.15)
-        self.baseline = tuple(pyautogui.pixel(c.x(), c.y()))[:3]
+        hdc = user32.GetDC(None)
+        self.baseline = pixel(hdc, x, y)
+        user32.ReleaseDC(None, hdc)
         ov.show()
         self.update_baseline_label()
 
-    # ---------- custom codes ----------
     def add_code(self):
         code = self.custom_input.text().strip()
         if not code:
             return
         if not code.isdigit() or "0" in code:
-            QMessageBox.warning(self, "Invalid code", "Use digits 1–9 only.")
+            QMessageBox.warning(self, "Invalid code", "Use digits 1-9 only.")
             return
         if len(code) != self.length.value():
-            QMessageBox.warning(
-                self, "Invalid length",
-                f"Code must contain exactly {self.length.value()} digits."
-            )
+            QMessageBox.warning(self, "Invalid length", f"Code must be {self.length.value()} digits.")
             return
         if self.custom_list.findItems(code, Qt.MatchExactly):
             return
@@ -622,9 +756,7 @@ class MainWindow(QWidget):
         self.custom_input.clear()
 
     def import_codes(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Import combinations", "", "Text files (*.txt)"
-        )
+        path, _ = QFileDialog.getOpenFileName(self, "Import combinations", "", "Text files (*.txt)")
         if not path:
             return
         with open(path, encoding="utf-8", errors="ignore") as f:
@@ -647,16 +779,63 @@ class MainWindow(QWidget):
         for item in self.custom_list.selectedItems():
             self.custom_list.takeItem(self.custom_list.row(item))
 
-    # ---------- run control ----------
+    def on_log(self, msg):
+        self.debug_log.addItem(msg)
+        self.debug_log.scrollToBottom()
+
+    def run_debug(self):
+        if self.worker:
+            return
+        code = self.debug_input.text().strip()
+        n = self.length.value()
+        if not code.isdigit() or "0" in code or len(code) != n:
+            QMessageBox.warning(self, "Invalid test code", f"Enter {n} digits, 1-9 only.")
+            return
+        missing = [k for k in self.required_keys() if k not in self.overlays]
+        if missing:
+            QMessageBox.warning(self, "Map buttons first", "Show overlays and position every dot.")
+            return
+        if self.use_watch.isChecked() and not self.baseline:
+            QMessageBox.warning(self, "No baseline", "Click 'Capture baseline' first, or untick watch.")
+            return
+
+        coords = self.get_coords()
+        watch = None
+        if self.use_watch.isChecked():
+            watch = {"xy": coords["watch"], "baseline": self.baseline,
+                     "tol": self.tol.value(), "settle": self.settle.value()}
+
+        cfg = {
+            "coords": {d: coords[d] for d in "123456789"},
+            "digits": n,
+            "digit_delay_ms": self.digit_delay.value(),
+            "move_settle_ms": self.move_settle.value(),
+            "step_delay_ms": self.step_delay.value(),
+            "press_ms": self.press.value(),
+            "reset_retries": self.reset_retries.value(),
+            "custom": [], "start_index": 0, "skip_custom": True,
+            "confirm": coords["confirm"] if self.use_confirm.isChecked() else None,
+            "reset": coords["reset"] if self.use_reset.isChecked() else None,
+            "watch": watch,
+            "countdown": 0,
+            "debug_code": code,
+        }
+        self.debug_log.clear()
+        self.debug_mode = True
+        self.set_overlays_visible(False)
+        QApplication.processEvents()
+        time.sleep(0.3)
+        self.worker = BruteWorker(cfg, self.signals)
+        self.worker.start()
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+
     def start(self):
         if self.worker:
             return
         missing = [k for k in self.required_keys() if k not in self.overlays]
         if missing:
-            QMessageBox.warning(
-                self, "Map buttons first",
-                "Click 'Show / reset overlays' and position every dot over its matching game button."
-            )
+            QMessageBox.warning(self, "Map buttons first", "Show overlays and position every dot.")
             return
         if self.use_watch.isChecked() and not self.baseline:
             QMessageBox.warning(self, "No baseline", "Click 'Capture baseline' first.")
@@ -668,36 +847,36 @@ class MainWindow(QWidget):
             cp = load_checkpoint()
             if cp:
                 if cp.get("length") != n:
-                    QMessageBox.warning(
-                        self, "Checkpoint mismatch",
-                        f"Checkpoint is for length {cp.get('length')}, current length is {n}. "
-                        "Change the length or clear the checkpoint."
-                    )
+                    QMessageBox.warning(self, "Checkpoint mismatch",
+                                         f"Checkpoint is length {cp.get('length')}, current is {n}.")
                     return
                 start_index = int(cp.get("index", 0))
                 skip_custom = bool(cp.get("custom_done"))
 
         coords = self.get_coords()
+        l, t, r, b = phys_rect(self)
+        if any(l <= x <= r and t <= y <= b for x, y in coords.values()):
+            QMessageBox.warning(self, "Window in the way", "Move this window off the game area first.")
+            return
+
         custom = []
         if self.use_custom.isChecked():
-            custom = [
-                t for t in (self.custom_list.item(i).text() for i in range(self.custom_list.count()))
-                if len(t) == n
-            ]
+            custom = [self.custom_list.item(i).text() for i in range(self.custom_list.count())
+                      if len(self.custom_list.item(i).text()) == n]
 
         watch = None
         if self.use_watch.isChecked():
-            watch = {
-                "xy": coords["watch"],
-                "baseline": self.baseline,
-                "tol": self.tol.value(),
-                "settle": self.settle.value(),
-            }
+            watch = {"xy": coords["watch"], "baseline": self.baseline,
+                     "tol": self.tol.value(), "settle": self.settle.value()}
 
         cfg = {
             "coords": {d: coords[d] for d in "123456789"},
             "digits": n,
-            "delay_ms": self.delay.value(),
+            "digit_delay_ms": self.digit_delay.value(),
+            "move_settle_ms": self.move_settle.value(),
+            "step_delay_ms": self.step_delay.value(),
+            "press_ms": self.press.value(),
+            "reset_retries": self.reset_retries.value(),
             "custom": custom,
             "start_index": start_index,
             "skip_custom": skip_custom,
@@ -708,9 +887,10 @@ class MainWindow(QWidget):
         }
 
         self.set_overlays_visible(False)
+        QApplication.processEvents()
+        time.sleep(0.3)
         self.worker = BruteWorker(cfg, self.signals)
         self.worker.start()
-
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
 
@@ -730,9 +910,7 @@ class MainWindow(QWidget):
         self.current_label.setText(f"Starting in {s}…")
 
     def on_progress(self, done, total, code, rate):
-        self.progress_label.setText(
-            f"Tested: {done:,} / {total:,} ({done / total * 100:.6f}%)"
-        )
+        self.progress_label.setText(f"Tested: {done:,} / {total:,} ({done / total * 100:.6f}%)")
         self.current_label.setText(f"Current: {code}")
         eta = (total - done) / rate if rate > 0 else None
         self.rate_label.setText(f"Speed: {rate:,.1f} codes/s | ETA: {fmt_eta(eta)}")
@@ -742,18 +920,24 @@ class MainWindow(QWidget):
         self.current_label.setText(f"Current: {code}")
         self.raise_()
         self.activateWindow()
-        QMessageBox.information(self, "Success detected", f"Watched pixel changed on code: {code}")
+        if not self.debug_mode:
+            QMessageBox.information(self, "Success detected", f"Watched pixel changed on code: {code}")
+        self.debug_mode = False
 
     def on_failed(self, msg):
         self.run_ended()
+        self.debug_mode = False
         QMessageBox.critical(self, "Worker error", msg)
 
     def on_finished(self):
         self.run_ended()
-        QMessageBox.information(self, "Finished", "All configured combinations have been attempted.")
+        if not self.debug_mode:
+            QMessageBox.information(self, "Finished", "All configured combinations have been attempted.")
+        self.debug_mode = False
 
     def on_stopped(self):
         self.run_ended()
+        self.debug_mode = False
 
     def closeEvent(self, event):
         self.hotkeys.stop()
