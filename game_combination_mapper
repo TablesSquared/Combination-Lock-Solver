@@ -1,88 +1,239 @@
+import json
 import os
 import sys
 import time
 import threading
-from itertools import product
 
 from PySide6.QtCore import Qt, QPoint, Signal, QObject
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QWidget, QPushButton, QLabel, QLineEdit, QSpinBox,
     QDoubleSpinBox, QVBoxLayout, QHBoxLayout, QListWidget, QMessageBox,
-    QCheckBox, QGroupBox
+    QCheckBox, QGroupBox, QFileDialog
 )
 
 import pyautogui
 pyautogui.PAUSE = 0
 from pynput import keyboard
 
-# pip install pyautogui pynput
+# pip install pyautogui pynput PySide6
+
+BASE_DIR = os.path.dirname(
+    sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+)
+CHECKPOINT = os.path.join(BASE_DIR, "checkpoint.json")
+LAYOUT = os.path.join(BASE_DIR, "layout.json")
+
+RED = QColor(220, 40, 40, 180)
+EXTRA = {
+    "confirm": ("OK", QColor(40, 160, 60, 180)),
+    "reset": ("R", QColor(220, 140, 20, 180)),
+    "watch": ("W", QColor(40, 100, 220, 180)),
+}
+DEFAULT_POS = {
+    str(d): (100 + ((d - 1) % 3) * 60, 100 + ((d - 1) // 3) * 60) for d in range(1, 10)
+}
+DEFAULT_POS.update({"confirm": (100, 290), "reset": (160, 290), "watch": (220, 290)})
+
+
+def index_to_code(i, n):
+    out = []
+    for _ in range(n):
+        i, r = divmod(i, 9)
+        out.append(str(r + 1))
+    return "".join(reversed(out))
+
+
+def fmt_eta(s):
+    if s is None:
+        return "—"
+    s = int(s)
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    if d:
+        return f"{d}d {h}h {m}m"
+    if h:
+        return f"{h}h {m}m {s}s"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def save_checkpoint(length, index, custom_done):
+    tmp = CHECKPOINT + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"length": length, "index": index, "custom_done": custom_done}, f)
+    os.replace(tmp, CHECKPOINT)
+
+
+def load_checkpoint():
+    try:
+        with open(CHECKPOINT) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def clear_checkpoint():
+    try:
+        os.remove(CHECKPOINT)
+    except OSError:
+        pass
 
 
 class WorkerSignals(QObject):
-    progress = Signal(int, int, str)
+    progress = Signal(int, int, str, float)
+    countdown = Signal(int)
+    found = Signal(str)
+    failed = Signal(str)
     finished = Signal()
     stopped = Signal()
 
 
 class BruteWorker(threading.Thread):
-    def __init__(self, coords, digits, delay_ms, custom_codes, signals):
+    def __init__(self, cfg, signals):
         super().__init__(daemon=True)
-        self.coords = coords
-        self.digits = digits
-        self.delay = max(0.0, delay_ms / 1000.0)
-        self.custom_codes = custom_codes
+        self.cfg = cfg
         self.signals = signals
+        self.delay = max(0.0, cfg["delay_ms"] / 1000.0)
         self.stop_event = threading.Event()
 
     def stop(self):
         self.stop_event.set()
 
+    def click(self, xy):
+        pyautogui.click(xy[0], xy[1])
+        if self.delay:
+            time.sleep(self.delay)
+
     def click_code(self, code):
-        for digit in code:
+        for d in code:
             if self.stop_event.is_set():
                 return False
-            x, y = self.coords[digit]
-            pyautogui.click(x, y)
-            if self.delay:
-                time.sleep(self.delay)
+            self.click(self.cfg["coords"][d])
         return True
 
+    def color_changed(self):
+        w = self.cfg["watch"]
+        cur = pyautogui.pixel(w["xy"][0], w["xy"][1])
+        return max(abs(a - b) for a, b in zip(cur, w["baseline"])) > w["tol"]
+
+    def hit(self):
+        w = self.cfg["watch"]
+        if not w:
+            return False
+        if w["settle"]:
+            time.sleep(w["settle"] / 1000.0)
+        if not self.color_changed():
+            return False
+        time.sleep(0.1)
+        return self.color_changed()
+
+    def attempt(self, code):
+        if not self.click_code(code):
+            return "stopped"
+        if self.cfg["confirm"]:
+            self.click(self.cfg["confirm"])
+        if self.hit():
+            return "hit"
+        if self.cfg["reset"]:
+            self.click(self.cfg["reset"])
+        return "ok"
+
     def run(self):
+        try:
+            self._run()
+        except pyautogui.FailSafeException:
+            self.signals.stopped.emit()
+        except Exception as e:
+            self.signals.failed.emit(f"{type(e).__name__}: {e}")
+
+    def _run(self):
+        c = self.cfg
+        n = c["digits"]
+        total = 9 ** n
+
+        for s in range(c["countdown"], 0, -1):
+            self.signals.countdown.emit(s)
+            for _ in range(10):
+                if self.stop_event.is_set():
+                    self.signals.stopped.emit()
+                    return
+                time.sleep(0.1)
+        if self.stop_event.is_set():
+            self.signals.stopped.emit()
+            return
+
+        if c["reset"]:
+            self.click(c["reset"])
+
+        t0 = time.time()
+        session = 0
+        last_emit = 0.0
+        last_save = 0.0
         seen = set()
-        ordered = []
-        for code in self.custom_codes:
-            if code and code not in seen:
+        custom_done = c["skip_custom"]
+
+        def report(done, code, force=False):
+            nonlocal last_emit
+            now = time.time()
+            if force or now - last_emit >= 0.25:
+                last_emit = now
+                rate = session / max(now - t0, 1e-9)
+                self.signals.progress.emit(done, total, code, rate)
+
+        def save(idx, force=False):
+            nonlocal last_save
+            now = time.time()
+            if force or now - last_save >= 2.0:
+                last_save = now
+                save_checkpoint(n, idx, custom_done)
+
+        if not custom_done:
+            save(0, force=True)
+            for code in c["custom"]:
+                if code in seen:
+                    continue
                 seen.add(code)
-                ordered.append(code)
+                r = self.attempt(code)
+                if r == "stopped":
+                    self.signals.stopped.emit()
+                    return
+                session += 1
+                report(session, code, force=(r == "hit"))
+                if r == "hit":
+                    self.signals.found.emit(code)
+                    return
+            custom_done = True
 
-        total = 9 ** self.digits
-        tested = 0
-
-        for code in ordered:
-            if not self.click_code(code):
-                self.signals.stopped.emit()
-                return
-            tested += 1
-            self.signals.progress.emit(tested, total, code)
-
-        for tup in product("123456789", repeat=self.digits):
-            code = "".join(tup)
+        for idx in range(c["start_index"], total):
+            code = index_to_code(idx, n)
             if code in seen:
                 continue
-            if not self.click_code(code):
+            r = self.attempt(code)
+            if r == "stopped":
+                save(idx, force=True)
                 self.signals.stopped.emit()
                 return
-            tested += 1
-            self.signals.progress.emit(tested, total, code)
+            session += 1
+            if r == "hit":
+                save(idx, force=True)
+                report(idx + 1, code, force=True)
+                self.signals.found.emit(code)
+                return
+            report(idx + 1, code)
+            save(idx + 1)
 
+        clear_checkpoint()
         self.signals.finished.emit()
 
 
 class Overlay(QWidget):
-    def __init__(self, digit):
+    def __init__(self, label, color=RED):
         super().__init__()
-        self.digit = digit
+        self.label = str(label)
+        self.color = color
         self.setWindowFlags(
             Qt.FramelessWindowHint |
             Qt.WindowStaysOnTopHint |
@@ -95,12 +246,12 @@ class Overlay(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setBrush(QColor(220, 40, 40, 180))
+        p.setBrush(self.color)
         p.setPen(QPen(Qt.white, 2))
         p.drawEllipse(2, 2, 38, 38)
         p.setPen(Qt.white)
-        p.setFont(QFont("Arial", 14, QFont.Bold))
-        p.drawText(self.rect(), Qt.AlignCenter, str(self.digit))
+        p.setFont(QFont("Arial", 14 if len(self.label) == 1 else 11, QFont.Bold))
+        p.drawText(self.rect(), Qt.AlignCenter, self.label)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -120,12 +271,19 @@ class MainWindow(QWidget):
         self.setWindowTitle("Game Combination Mapper")
         self.overlays = {}
         self.worker = None
+        self.baseline = None
         self.signals = WorkerSignals()
         self.signals.progress.connect(self.on_progress)
+        self.signals.countdown.connect(self.on_countdown)
+        self.signals.found.connect(self.on_found)
+        self.signals.failed.connect(self.on_failed)
         self.signals.finished.connect(self.on_finished)
         self.signals.stopped.connect(self.on_stopped)
 
         self.build_ui()
+
+        if os.path.exists(LAYOUT):
+            self.load_layout(quiet=True)
 
         self.run_sig.connect(self.start)
         self.stop_sig.connect(self.stop)
@@ -146,21 +304,74 @@ class MainWindow(QWidget):
         info.setWordWrap(True)
         root.addWidget(info)
 
+        # Button mapping
         map_box = QGroupBox("Button mapping")
         map_layout = QVBoxLayout(map_box)
 
         row = QHBoxLayout()
-        self.map_button = QPushButton("Show / reset 1–9 overlays")
+        self.map_button = QPushButton("Show / reset overlays")
         self.map_button.clicked.connect(self.show_overlays)
         row.addWidget(self.map_button)
-
         self.hide_button = QPushButton("Hide overlays")
         self.hide_button.clicked.connect(self.hide_overlays)
         row.addWidget(self.hide_button)
         map_layout.addLayout(row)
 
+        row2 = QHBoxLayout()
+        save_btn = QPushButton("Save layout")
+        save_btn.clicked.connect(self.save_layout)
+        row2.addWidget(save_btn)
+        load_btn = QPushButton("Load layout")
+        load_btn.clicked.connect(lambda: self.load_layout())
+        row2.addWidget(load_btn)
+        map_layout.addLayout(row2)
+
+        self.use_confirm = QCheckBox("Confirm button (OK dot, clicked after each code)")
+        self.use_reset = QCheckBox("Reset button (R dot, clicked after each code)")
+        map_layout.addWidget(self.use_confirm)
+        map_layout.addWidget(self.use_reset)
+
         root.addWidget(map_box)
 
+        # Success detection
+        det_box = QGroupBox("Success detection")
+        det_layout = QVBoxLayout(det_box)
+
+        self.use_watch = QCheckBox("Stop when watched pixel changes (W dot)")
+        det_layout.addWidget(self.use_watch)
+
+        base_row = QHBoxLayout()
+        cap_btn = QPushButton("Capture baseline")
+        cap_btn.clicked.connect(self.capture_baseline)
+        base_row.addWidget(cap_btn)
+        self.baseline_label = QLabel("Baseline: not set")
+        base_row.addWidget(self.baseline_label)
+        det_layout.addLayout(base_row)
+
+        tol_row = QHBoxLayout()
+        tol_row.addWidget(QLabel("Tolerance (0–255):"))
+        self.tol = QSpinBox()
+        self.tol.setRange(0, 255)
+        self.tol.setValue(30)
+        tol_row.addWidget(self.tol)
+        tol_row.addWidget(QLabel("Settle (ms):"))
+        self.settle = QSpinBox()
+        self.settle.setRange(0, 5000)
+        self.settle.setValue(30)
+        tol_row.addWidget(self.settle)
+        det_layout.addLayout(tol_row)
+
+        root.addWidget(det_box)
+
+        self.extra_boxes = {
+            "confirm": self.use_confirm,
+            "reset": self.use_reset,
+            "watch": self.use_watch,
+        }
+        for cb in self.extra_boxes.values():
+            cb.toggled.connect(self.sync_extras)
+
+        # Settings
         cfg = QGroupBox("Brute-force settings")
         cfg_layout = QVBoxLayout(cfg)
 
@@ -182,8 +393,17 @@ class MainWindow(QWidget):
         speed_row.addWidget(self.delay)
         cfg_layout.addLayout(speed_row)
 
+        cd_row = QHBoxLayout()
+        cd_row.addWidget(QLabel("Start countdown (s):"))
+        self.countdown = QSpinBox()
+        self.countdown.setRange(0, 60)
+        self.countdown.setValue(3)
+        cd_row.addWidget(self.countdown)
+        cfg_layout.addLayout(cd_row)
+
         root.addWidget(cfg)
 
+        # Custom combinations
         custom_box = QGroupBox("Custom combinations (optional)")
         custom_layout = QVBoxLayout(custom_box)
 
@@ -199,6 +419,10 @@ class MainWindow(QWidget):
         add_btn = QPushButton("Add")
         add_btn.clicked.connect(self.add_code)
         add_row.addWidget(add_btn)
+
+        import_btn = QPushButton("Import .txt")
+        import_btn.clicked.connect(self.import_codes)
+        add_row.addWidget(import_btn)
         custom_layout.addLayout(add_row)
 
         self.custom_list = QListWidget()
@@ -210,14 +434,29 @@ class MainWindow(QWidget):
 
         root.addWidget(custom_box)
 
+        # Progress
         stats = QGroupBox("Progress")
         stats_layout = QVBoxLayout(stats)
         self.progress_label = QLabel("Tested: 0")
         self.current_label = QLabel("Current: —")
+        self.rate_label = QLabel("Speed: — | ETA: —")
         self.total_label = QLabel("Search space: —")
         stats_layout.addWidget(self.progress_label)
         stats_layout.addWidget(self.current_label)
+        stats_layout.addWidget(self.rate_label)
         stats_layout.addWidget(self.total_label)
+
+        cp_row = QHBoxLayout()
+        self.resume_box = QCheckBox("Resume from checkpoint")
+        self.resume_box.setChecked(True)
+        cp_row.addWidget(self.resume_box)
+        clear_cp = QPushButton("Clear checkpoint")
+        clear_cp.clicked.connect(self.clear_checkpoint_clicked)
+        cp_row.addWidget(clear_cp)
+        stats_layout.addLayout(cp_row)
+        self.cp_label = QLabel("Checkpoint: none")
+        stats_layout.addWidget(self.cp_label)
+
         root.addWidget(stats)
 
         controls = QHBoxLayout()
@@ -237,26 +476,133 @@ class MainWindow(QWidget):
         root.addWidget(QLabel("Hotkeys: F6 run | F7 stop | F8 kill"))
         root.addLayout(controls)
 
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(480)
         self.update_total()
+        self.refresh_checkpoint_label()
 
+    # ---------- helpers ----------
     def update_total(self):
         n = self.length.value()
         self.total_label.setText(f"Search space: {9 ** n:,} unique codes")
 
+    def refresh_checkpoint_label(self):
+        cp = load_checkpoint()
+        if cp:
+            length = cp.get("length", 0)
+            self.cp_label.setText(
+                f"Checkpoint: {cp.get('index', 0):,} / {9 ** length:,} (length {length})"
+            )
+        else:
+            self.cp_label.setText("Checkpoint: none")
+
+    def clear_checkpoint_clicked(self):
+        if self.worker:
+            return
+        clear_checkpoint()
+        self.refresh_checkpoint_label()
+
+    def update_baseline_label(self):
+        if self.baseline:
+            self.baseline_label.setText(f"Baseline: {tuple(self.baseline)}")
+        else:
+            self.baseline_label.setText("Baseline: not set")
+
+    # ---------- overlays ----------
+    def required_keys(self):
+        keys = [str(d) for d in range(1, 10)]
+        keys += [k for k, cb in self.extra_boxes.items() if cb.isChecked()]
+        return keys
+
+    def make_overlay(self, key, center=None):
+        if key in self.overlays:
+            self.overlays[key].close()
+        label, color = EXTRA.get(key, (key, RED))
+        ov = Overlay(label, color)
+        if center:
+            ov.move(center[0] - 20, center[1] - 20)
+        else:
+            ov.move(*DEFAULT_POS[key])
+        ov.show()
+        self.overlays[key] = ov
+
     def show_overlays(self):
         self.hide_overlays()
-        for digit in range(1, 10):
-            ov = Overlay(digit)
-            ov.move(100 + ((digit - 1) % 3) * 60, 100 + ((digit - 1) // 3) * 60)
-            ov.show()
-            self.overlays[digit] = ov
+        for key in self.required_keys():
+            self.make_overlay(key)
 
     def hide_overlays(self):
         for ov in self.overlays.values():
             ov.close()
         self.overlays.clear()
 
+    def set_overlays_visible(self, visible):
+        for ov in self.overlays.values():
+            ov.show() if visible else ov.hide()
+
+    def sync_extras(self):
+        for key, cb in self.extra_boxes.items():
+            if cb.isChecked() and key not in self.overlays:
+                self.make_overlay(key)
+            elif not cb.isChecked() and key in self.overlays:
+                self.overlays.pop(key).close()
+
+    def get_coords(self):
+        coords = {}
+        for key, ov in self.overlays.items():
+            c = ov.geometry().center()
+            coords[key] = (c.x(), c.y())
+        return coords
+
+    # ---------- layout ----------
+    def save_layout(self):
+        if not self.overlays:
+            QMessageBox.warning(self, "Nothing to save", "Show the overlays and position them first.")
+            return
+        data = {"points": {k: list(v) for k, v in self.get_coords().items()}}
+        if self.baseline:
+            data["baseline"] = list(self.baseline)
+        with open(LAYOUT, "w") as f:
+            json.dump(data, f)
+
+    def load_layout(self, quiet=False):
+        try:
+            with open(LAYOUT) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            if not quiet:
+                QMessageBox.warning(self, "No layout", "No saved layout found.")
+            return
+        points = data.get("points", {})
+        for key, cb in self.extra_boxes.items():
+            cb.blockSignals(True)
+            cb.setChecked(key in points)
+            cb.blockSignals(False)
+        self.hide_overlays()
+        for key, xy in points.items():
+            if key in DEFAULT_POS:
+                self.make_overlay(key, tuple(xy))
+        b = data.get("baseline")
+        self.baseline = tuple(b) if b else None
+        self.update_baseline_label()
+
+    # ---------- success detection ----------
+    def capture_baseline(self):
+        ov = self.overlays.get("watch")
+        if not ov:
+            QMessageBox.warning(
+                self, "No watch dot",
+                "Enable 'Stop when watched pixel changes' and place the W dot over the indicator."
+            )
+            return
+        c = ov.geometry().center()
+        ov.hide()
+        QApplication.processEvents()
+        time.sleep(0.15)
+        self.baseline = tuple(pyautogui.pixel(c.x(), c.y()))[:3]
+        ov.show()
+        self.update_baseline_label()
+
+    # ---------- custom codes ----------
     def add_code(self):
         code = self.custom_input.text().strip()
         if not code:
@@ -275,34 +621,94 @@ class MainWindow(QWidget):
         self.custom_list.addItem(code)
         self.custom_input.clear()
 
+    def import_codes(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import combinations", "", "Text files (*.txt)"
+        )
+        if not path:
+            return
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            tokens = f.read().replace(",", " ").split()
+        n = self.length.value()
+        existing = {self.custom_list.item(i).text() for i in range(self.custom_list.count())}
+        new, bad = [], 0
+        for t in tokens:
+            if t in existing:
+                continue
+            if t.isascii() and t.isdigit() and "0" not in t and len(t) == n:
+                existing.add(t)
+                new.append(t)
+            else:
+                bad += 1
+        self.custom_list.addItems(new)
+        QMessageBox.information(self, "Import", f"Added {len(new)}. Skipped {bad} invalid.")
+
     def remove_code(self):
         for item in self.custom_list.selectedItems():
             self.custom_list.takeItem(self.custom_list.row(item))
 
-    def get_coords(self):
-        coords = {}
-        for digit, ov in self.overlays.items():
-            center = ov.geometry().center()
-            coords[str(digit)] = (center.x(), center.y())
-        return coords
-
+    # ---------- run control ----------
     def start(self):
         if self.worker:
             return
-        if len(self.overlays) != 9:
+        missing = [k for k in self.required_keys() if k not in self.overlays]
+        if missing:
             QMessageBox.warning(
                 self, "Map buttons first",
-                "Click 'Show / reset 1–9 overlays' and position every dot over its matching game button."
+                "Click 'Show / reset overlays' and position every dot over its matching game button."
             )
             return
+        if self.use_watch.isChecked() and not self.baseline:
+            QMessageBox.warning(self, "No baseline", "Click 'Capture baseline' first.")
+            return
+
+        n = self.length.value()
+        start_index, skip_custom = 0, False
+        if self.resume_box.isChecked():
+            cp = load_checkpoint()
+            if cp:
+                if cp.get("length") != n:
+                    QMessageBox.warning(
+                        self, "Checkpoint mismatch",
+                        f"Checkpoint is for length {cp.get('length')}, current length is {n}. "
+                        "Change the length or clear the checkpoint."
+                    )
+                    return
+                start_index = int(cp.get("index", 0))
+                skip_custom = bool(cp.get("custom_done"))
 
         coords = self.get_coords()
-        n = self.length.value()
         custom = []
         if self.use_custom.isChecked():
-            custom = [self.custom_list.item(i).text() for i in range(self.custom_list.count())]
+            custom = [
+                t for t in (self.custom_list.item(i).text() for i in range(self.custom_list.count()))
+                if len(t) == n
+            ]
 
-        self.worker = BruteWorker(coords, n, self.delay.value(), custom, self.signals)
+        watch = None
+        if self.use_watch.isChecked():
+            watch = {
+                "xy": coords["watch"],
+                "baseline": self.baseline,
+                "tol": self.tol.value(),
+                "settle": self.settle.value(),
+            }
+
+        cfg = {
+            "coords": {d: coords[d] for d in "123456789"},
+            "digits": n,
+            "delay_ms": self.delay.value(),
+            "custom": custom,
+            "start_index": start_index,
+            "skip_custom": skip_custom,
+            "confirm": coords["confirm"] if self.use_confirm.isChecked() else None,
+            "reset": coords["reset"] if self.use_reset.isChecked() else None,
+            "watch": watch,
+            "countdown": self.countdown.value(),
+        }
+
+        self.set_overlays_visible(False)
+        self.worker = BruteWorker(cfg, self.signals)
         self.worker.start()
 
         self.start_btn.setEnabled(False)
@@ -313,22 +719,41 @@ class MainWindow(QWidget):
             self.worker.stop()
         self.stop_btn.setEnabled(False)
 
-    def on_progress(self, tested, total, code):
-        self.progress_label.setText(
-            f"Tested: {tested:,} / {total:,} ({tested / total * 100:.6f}%)"
-        )
-        self.current_label.setText(f"Current: {code}")
-
-    def on_finished(self):
+    def run_ended(self):
+        self.worker = None
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.worker = None
+        self.set_overlays_visible(True)
+        self.refresh_checkpoint_label()
+
+    def on_countdown(self, s):
+        self.current_label.setText(f"Starting in {s}…")
+
+    def on_progress(self, done, total, code, rate):
+        self.progress_label.setText(
+            f"Tested: {done:,} / {total:,} ({done / total * 100:.6f}%)"
+        )
+        self.current_label.setText(f"Current: {code}")
+        eta = (total - done) / rate if rate > 0 else None
+        self.rate_label.setText(f"Speed: {rate:,.1f} codes/s | ETA: {fmt_eta(eta)}")
+
+    def on_found(self, code):
+        self.run_ended()
+        self.current_label.setText(f"Current: {code}")
+        self.raise_()
+        self.activateWindow()
+        QMessageBox.information(self, "Success detected", f"Watched pixel changed on code: {code}")
+
+    def on_failed(self, msg):
+        self.run_ended()
+        QMessageBox.critical(self, "Worker error", msg)
+
+    def on_finished(self):
+        self.run_ended()
         QMessageBox.information(self, "Finished", "All configured combinations have been attempted.")
 
     def on_stopped(self):
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        self.worker = None
+        self.run_ended()
 
     def closeEvent(self, event):
         self.hotkeys.stop()
