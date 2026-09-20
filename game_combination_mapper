@@ -13,7 +13,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QWidget, QPushButton, QLabel, QLineEdit, QSpinBox,
     QVBoxLayout, QHBoxLayout, QListWidget, QMessageBox, QCheckBox,
-    QGroupBox, QFileDialog, QScrollArea
+    QGroupBox, QFileDialog, QScrollArea, QTabWidget
 )
 from pynput import keyboard
 
@@ -29,8 +29,8 @@ RED = QColor(220, 40, 40, 180)
 EXTRA = {"confirm": ("OK", QColor(40, 160, 60, 180)),
          "reset": ("R", QColor(220, 140, 20, 180)),
          "watch": ("W", QColor(40, 100, 220, 180))}
-DEFAULT_POS = {str(d): (100 + ((d - 1) % 3) * 60, 100 + ((d - 1) // 3) * 60) for d in range(1, 10)}
-DEFAULT_POS.update({"confirm": (100, 290), "reset": (160, 290), "watch": (220, 290)})
+DEFAULT_SYMBOLS = list("1234567890")
+EXTRA_POS = {"confirm": (420, 100), "reset": (420, 160), "watch": (420, 220)}
 
 # ---------------- native layer ----------------
 user32 = ctypes.WinDLL("user32")
@@ -122,10 +122,10 @@ def wait(s):
         pass
 
 
-def code_index(code):
+def code_index(seq, base):
     i = 0
-    for ch in code:
-        i = i * 9 + int(ch) - 1
+    for x in seq:
+        i = i * base + x
     return i
 
 
@@ -145,10 +145,11 @@ def fmt_eta(s):
     return f"{s}s"
 
 
-def save_checkpoint(length, index, custom_done):
+def save_checkpoint(symbols, length, index, custom_done):
     tmp = CHECKPOINT + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"length": length, "index": index, "custom_done": custom_done}, f)
+        json.dump({"symbols": symbols, "length": length, "index": index,
+                   "custom_done": custom_done}, f)
     os.replace(tmp, CHECKPOINT)
 
 
@@ -168,7 +169,7 @@ def clear_checkpoint():
 
 
 class WorkerSignals(QObject):
-    progress = Signal(int, int, str, float)
+    progress = Signal(object, object, str, float)
     countdown = Signal(int)
     found = Signal(str)
     failed = Signal(str)
@@ -195,7 +196,8 @@ class BruteWorker(threading.Thread):
         self.send = user32.SendInput
         self.pt = wt.POINT()
         self.hdc = None
-        self.events = [cfg["coords"][str(d)] for d in range(1, 10)]  # index 0 = button "1"
+        self.syms = cfg["symbols"]
+        self.events = [cfg["coords"][s] for s in self.syms]  # index i = symbols[i]
         self.confirm_xy = cfg["confirm"]
         self.reset_xy = cfg["reset"]
         w = cfg["watch"]
@@ -265,7 +267,7 @@ class BruteWorker(threading.Thread):
         for x in digits:
             if self.stopping:
                 return STOPPED
-            self.click(self.events[x], f"digit {x + 1}")
+            self.click(self.events[x], f"digit {self.syms[x]}")
             wait(self.digit_delay)
         wait(self.step_delay)
 
@@ -295,13 +297,15 @@ class BruteWorker(threading.Thread):
     def _run(self):
         c = self.cfg
         n = c["digits"]
-        total = 9 ** n
+        base = len(self.syms)
+        total = base ** n
+        label = lambda seq: "".join(self.syms[x] for x in seq)
 
         if self.debug_code:
             if self.watch:
                 self.hdc = user32.GetDC(None)
-            self.signals.log.emit(f"--- test cycle: code {self.debug_code} ---")
-            res = self.attempt([int(ch) - 1 for ch in self.debug_code])
+            self.signals.log.emit(f"--- test cycle: code {label(self.debug_code)} ---")
+            res = self.attempt(self.debug_code)
             outcome = {STOPPED: "STOPPED", OK: "OK (no pixel change / no watch)", HIT: "HIT (pixel changed)"}[res]
             self.signals.log.emit(f"Result: {outcome}")
             self.signals.finished.emit()
@@ -328,13 +332,13 @@ class BruteWorker(threading.Thread):
         skip = set()
 
         if not c["skip_custom"]:
-            save_checkpoint(n, 0, False)
+            save_checkpoint(self.syms, n, 0, False)
             seen = set()
-            for code in c["custom"]:
-                if code in seen:
+            for text, seq in c["custom"]:
+                if seq in seen:
                     continue
-                seen.add(code)
-                res = self.attempt([int(ch) - 1 for ch in code])
+                seen.add(seq)
+                res = self.attempt(seq)
                 if res == STOPPED:
                     self.signals.stopped.emit()
                     return
@@ -342,17 +346,17 @@ class BruteWorker(threading.Thread):
                 now = perf_counter()
                 if res == HIT or now - last_emit >= 0.25:
                     last_emit = now
-                    emit(session, total, code, session / max(now - t0, 1e-9))
+                    emit(session, total, text, session / max(now - t0, 1e-9))
                 if res == HIT:
-                    self.signals.found.emit(code)
+                    self.signals.found.emit(text)
                     return
-            skip = {code_index(x) for x in seen}
+            skip = {code_index(s, base) for s in seen}
 
         idx = c["start_index"]
         r = idx
         d = []
         for _ in range(n):
-            r, m = divmod(r, 9)
+            r, m = divmod(r, base)
             d.append(m)
         d.reverse()
 
@@ -360,14 +364,14 @@ class BruteWorker(threading.Thread):
             if idx not in skip:
                 res = self.attempt(d)
                 if res == STOPPED:
-                    save_checkpoint(n, idx, True)
+                    save_checkpoint(self.syms, n, idx, True)
                     self.signals.stopped.emit()
                     return
                 session += 1
                 now = perf_counter()
-                code = "".join(str(x + 1) for x in d)
+                code = label(d)
                 if res == HIT:
-                    save_checkpoint(n, idx, True)
+                    save_checkpoint(self.syms, n, idx, True)
                     emit(idx + 1, total, code, session / max(now - t0, 1e-9))
                     self.signals.found.emit(code)
                     return
@@ -376,11 +380,11 @@ class BruteWorker(threading.Thread):
                     emit(idx + 1, total, code, session / max(now - t0, 1e-9))
                 if now - last_save >= 2.0:
                     last_save = now
-                    save_checkpoint(n, idx + 1, True)
+                    save_checkpoint(self.syms, n, idx + 1, True)
             idx += 1
             i = n - 1
             while i >= 0:
-                if d[i] < 8:
+                if d[i] < base - 1:
                     d[i] += 1
                     break
                 d[i] = 0
@@ -466,19 +470,21 @@ class MainWindow(QWidget):
     def build_ui(self):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         content = QWidget()
         scroll.setWidget(content)
-        outer.addWidget(scroll)
+        self.tabs.addTab(scroll, "Main")
 
         root = QVBoxLayout(content)
         root.setSpacing(6)
         root.setContentsMargins(8, 8, 8, 8)
 
-        info = QLabel("Map the game's 1-9 buttons. Then set a code length and optional custom codes.")
+        info = QLabel("Map the game's 0-9 buttons. Then set a code length and optional custom codes.")
         info.setWordWrap(True)
         root.addWidget(info)
 
@@ -506,6 +512,9 @@ class MainWindow(QWidget):
         self.use_reset = QCheckBox("Reset button before each attempt (R dot)")
         map_layout.addWidget(self.use_confirm)
         map_layout.addWidget(self.use_reset)
+        self.use_adv = QCheckBox("Advanced (custom symbol set)")
+        self.use_adv.toggled.connect(self.on_adv_toggled)
+        map_layout.addWidget(self.use_adv)
         root.addWidget(map_box)
 
         det_box = QGroupBox("Success detection")
@@ -629,20 +638,144 @@ class MainWindow(QWidget):
         root.addWidget(QLabel("Hotkeys: F6 run | F7 stop | F8 kill"))
         root.addLayout(controls)
 
+        # ---- Advanced tab (added to self.tabs only while the tickbox is on) ----
+        self.adv_tab = QWidget()
+        adv = QVBoxLayout(self.adv_tab)
+        adv_info = QLabel("Symbol set. Search order = list order. One dot per symbol. "
+                          "Emojis, symbols or multi-char tokens allowed (no spaces).")
+        adv_info.setWordWrap(True)
+        adv.addWidget(adv_info)
+        srow = QHBoxLayout()
+        self.sym_input = QLineEdit()
+        self.sym_input.setPlaceholderText("symbol, e.g. A, #, ab")
+        self.sym_input.returnPressed.connect(self.add_symbol)
+        srow.addWidget(self.sym_input)
+        b = QPushButton("Add")
+        b.clicked.connect(self.add_symbol)
+        srow.addWidget(b)
+        b = QPushButton("Import .txt")
+        b.clicked.connect(self.import_symbols)
+        srow.addWidget(b)
+        adv.addLayout(srow)
+        self.sym_list = QListWidget()
+        self.sym_list.setSelectionMode(QListWidget.ExtendedSelection)
+        self.sym_list.addItems(DEFAULT_SYMBOLS)
+        adv.addWidget(self.sym_list)
+        srow2 = QHBoxLayout()
+        b = QPushButton("Remove selected")
+        b.clicked.connect(self.remove_symbol)
+        srow2.addWidget(b)
+        b = QPushButton("Reset to 1-9,0")
+        b.clicked.connect(self.reset_symbols)
+        srow2.addWidget(b)
+        adv.addLayout(srow2)
+        self.sym_count = QLabel(f"{len(DEFAULT_SYMBOLS)} symbols")
+        adv.addWidget(self.sym_count)
+
         self.setMinimumWidth(480)
         self.resize(480, 640)
         self.update_total()
         self.refresh_checkpoint_label()
 
+    # ---------------- symbol set ----------------
+    def symbols(self):
+        if self.use_adv.isChecked():
+            return [self.sym_list.item(i).text() for i in range(self.sym_list.count())]
+        return DEFAULT_SYMBOLS
+
+    def on_adv_toggled(self, on):
+        idx = self.tabs.indexOf(self.adv_tab)
+        if on and idx < 0:
+            self.tabs.addTab(self.adv_tab, "Advanced")
+        elif not on and idx >= 0:
+            self.tabs.removeTab(idx)
+        self.symbols_changed()
+
+    def symbols_changed(self):
+        syms = self.symbols()
+        self.sym_count.setText(f"{len(syms)} symbols")
+        if self.overlays:
+            for key in [k for k in self.overlays if k not in EXTRA and k not in syms]:
+                self.overlays.pop(key).close()
+            for s in syms:
+                if s not in self.overlays:
+                    self.make_overlay(s)
+        self.update_total()
+
+    def add_symbols(self, items):
+        if self.worker:
+            return 0
+        have = {self.sym_list.item(i).text() for i in range(self.sym_list.count())}
+        new = []
+        for s in items:
+            if s and s not in have and s not in EXTRA:
+                have.add(s)
+                new.append(s)
+        self.sym_list.addItems(new)
+        self.symbols_changed()
+        return len(new)
+
+    def add_symbol(self):
+        s = self.sym_input.text().strip()
+        if s and not any(ch.isspace() for ch in s):
+            self.add_symbols([s])
+            self.sym_input.clear()
+
+    def import_symbols(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import symbols", "", "Text files (*.txt)")
+        if not path:
+            return
+        with open(path, encoding="utf-8-sig", errors="ignore") as f:
+            tokens = f.read().split()
+        added = self.add_symbols(tokens)
+        QMessageBox.information(self, "Import", f"Added {added}. Skipped {len(tokens) - added}.")
+
+    def remove_symbol(self):
+        if self.worker:
+            return
+        for item in self.sym_list.selectedItems():
+            self.sym_list.takeItem(self.sym_list.row(item))
+        self.symbols_changed()
+
+    def reset_symbols(self):
+        if self.worker:
+            return
+        self.sym_list.clear()
+        self.sym_list.addItems(DEFAULT_SYMBOLS)
+        self.symbols_changed()
+
+    def tokenize(self, code):
+        """Split code into symbol indices (greedy longest match). None if invalid."""
+        idx = {s: i for i, s in enumerate(self.symbols())}
+        order = sorted(idx, key=len, reverse=True)
+        out, p = [], 0
+        while p < len(code):
+            for s in order:
+                if code.startswith(s, p):
+                    out.append(idx[s])
+                    p += len(s)
+                    break
+            else:
+                return None
+        return tuple(out)
+
+    def default_pos(self, key):
+        if key in EXTRA_POS:
+            return EXTRA_POS[key]
+        i = self.symbols().index(key)
+        return 100 + (i % 5) * 60, 100 + (i // 5) * 60
+
+    # ---------------- ui helpers ----------------
     def update_total(self):
         n = self.length.value()
-        self.total_label.setText(f"Search space: {9 ** n:,} unique codes")
+        self.total_label.setText(f"Search space: {len(self.symbols()) ** n:,} unique codes")
 
     def refresh_checkpoint_label(self):
         cp = load_checkpoint()
         if cp:
             length = cp.get("length", 0)
-            self.cp_label.setText(f"Checkpoint: {cp.get('index', 0):,} / {9 ** length:,} (length {length})")
+            base = len(cp.get("symbols", range(9)))
+            self.cp_label.setText(f"Checkpoint: {cp.get('index', 0):,} / {base ** length:,} (length {length})")
         else:
             self.cp_label.setText("Checkpoint: none")
 
@@ -656,14 +789,14 @@ class MainWindow(QWidget):
         self.baseline_label.setText(f"Baseline: {tuple(self.baseline)}" if self.baseline else "Baseline: not set")
 
     def required_keys(self):
-        return [str(d) for d in range(1, 10)] + [k for k, cb in self.extra_boxes.items() if cb.isChecked()]
+        return self.symbols() + [k for k, cb in self.extra_boxes.items() if cb.isChecked()]
 
     def make_overlay(self, key, center=None):
         if key in self.overlays:
             self.overlays[key].close()
         label, color = EXTRA.get(key, (key, RED))
         ov = Overlay(label, color)
-        ov.move(*(center if center else DEFAULT_POS[key]))
+        ov.move(*(center or self.default_pos(key)))
         if center:
             ov.move(center[0] - 20, center[1] - 20)
         ov.show()
@@ -698,7 +831,8 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "Nothing to save", "Show the overlays and position them first.")
             return
         pts = {k: [ov.geometry().center().x(), ov.geometry().center().y()] for k, ov in self.overlays.items()}
-        data = {"points": pts}
+        data = {"points": pts, "advanced": self.use_adv.isChecked(),
+                "symbols": [self.sym_list.item(i).text() for i in range(self.sym_list.count())]}
         if self.baseline:
             data["baseline"] = list(self.baseline)
         with open(LAYOUT, "w") as f:
@@ -713,14 +847,26 @@ class MainWindow(QWidget):
                 QMessageBox.warning(self, "No layout", "No saved layout found.")
             return
         points = data.get("points", {})
+        if data.get("symbols"):
+            self.sym_list.clear()
+            self.sym_list.addItems(data["symbols"])
+        adv = bool(data.get("advanced"))
+        self.use_adv.blockSignals(True)
+        self.use_adv.setChecked(adv)
+        self.use_adv.blockSignals(False)
+        self.on_adv_toggled(adv)
         for key, cb in self.extra_boxes.items():
             cb.blockSignals(True)
             cb.setChecked(key in points)
             cb.blockSignals(False)
         self.hide_overlays()
+        syms = self.symbols()
         for key, xy in points.items():
-            if key in DEFAULT_POS:
+            if key in EXTRA or key in syms:
                 self.make_overlay(key, tuple(xy))
+        for key in self.required_keys():  # e.g. "0" missing from an older layout
+            if key not in self.overlays:
+                self.make_overlay(key)
         b = data.get("baseline")
         self.baseline = tuple(b) if b else None
         self.update_baseline_label()
@@ -744,11 +890,12 @@ class MainWindow(QWidget):
         code = self.custom_input.text().strip()
         if not code:
             return
-        if not code.isdigit() or "0" in code:
-            QMessageBox.warning(self, "Invalid code", "Use digits 1-9 only.")
+        seq = self.tokenize(code)
+        if seq is None:
+            QMessageBox.warning(self, "Invalid code", "Use mapped symbols only.")
             return
-        if len(code) != self.length.value():
-            QMessageBox.warning(self, "Invalid length", f"Code must be {self.length.value()} digits.")
+        if len(seq) != self.length.value():
+            QMessageBox.warning(self, "Invalid length", f"Code must be {self.length.value()} symbols.")
             return
         if self.custom_list.findItems(code, Qt.MatchExactly):
             return
@@ -759,15 +906,19 @@ class MainWindow(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, "Import combinations", "", "Text files (*.txt)")
         if not path:
             return
-        with open(path, encoding="utf-8", errors="ignore") as f:
-            tokens = f.read().replace(",", " ").split()
+        with open(path, encoding="utf-8-sig", errors="ignore") as f:
+            text = f.read()
+        if "," not in self.symbols():
+            text = text.replace(",", " ")
+        tokens = text.split()
         n = self.length.value()
         existing = {self.custom_list.item(i).text() for i in range(self.custom_list.count())}
         new, bad = [], 0
         for t in tokens:
             if t in existing:
                 continue
-            if t.isascii() and t.isdigit() and "0" not in t and len(t) == n:
+            seq = self.tokenize(t)
+            if seq is not None and len(seq) == n:
                 existing.add(t)
                 new.append(t)
             else:
@@ -788,8 +939,9 @@ class MainWindow(QWidget):
             return
         code = self.debug_input.text().strip()
         n = self.length.value()
-        if not code.isdigit() or "0" in code or len(code) != n:
-            QMessageBox.warning(self, "Invalid test code", f"Enter {n} digits, 1-9 only.")
+        seq = self.tokenize(code)
+        if seq is None or len(seq) != n:
+            QMessageBox.warning(self, "Invalid test code", f"Enter {n} mapped symbols.")
             return
         missing = [k for k in self.required_keys() if k not in self.overlays]
         if missing:
@@ -799,6 +951,7 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "No baseline", "Click 'Capture baseline' first, or untick watch.")
             return
 
+        syms = self.symbols()
         coords = self.get_coords()
         watch = None
         if self.use_watch.isChecked():
@@ -806,7 +959,8 @@ class MainWindow(QWidget):
                      "tol": self.tol.value(), "settle": self.settle.value()}
 
         cfg = {
-            "coords": {d: coords[d] for d in "123456789"},
+            "symbols": syms,
+            "coords": {s: coords[s] for s in syms},
             "digits": n,
             "digit_delay_ms": self.digit_delay.value(),
             "move_settle_ms": self.move_settle.value(),
@@ -818,7 +972,7 @@ class MainWindow(QWidget):
             "reset": coords["reset"] if self.use_reset.isChecked() else None,
             "watch": watch,
             "countdown": 0,
-            "debug_code": code,
+            "debug_code": seq,
         }
         self.debug_log.clear()
         self.debug_mode = True
@@ -841,14 +995,15 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "No baseline", "Click 'Capture baseline' first.")
             return
 
+        syms = self.symbols()
         n = self.length.value()
         start_index, skip_custom = 0, False
         if self.resume_box.isChecked():
             cp = load_checkpoint()
             if cp:
-                if cp.get("length") != n:
+                if cp.get("length") != n or cp.get("symbols") != syms:
                     QMessageBox.warning(self, "Checkpoint mismatch",
-                                         f"Checkpoint is length {cp.get('length')}, current is {n}.")
+                                        "Checkpoint was saved for a different length or symbol set.")
                     return
                 start_index = int(cp.get("index", 0))
                 skip_custom = bool(cp.get("custom_done"))
@@ -861,8 +1016,11 @@ class MainWindow(QWidget):
 
         custom = []
         if self.use_custom.isChecked():
-            custom = [self.custom_list.item(i).text() for i in range(self.custom_list.count())
-                      if len(self.custom_list.item(i).text()) == n]
+            for i in range(self.custom_list.count()):
+                text = self.custom_list.item(i).text()
+                seq = self.tokenize(text)
+                if seq is not None and len(seq) == n:
+                    custom.append((text, seq))
 
         watch = None
         if self.use_watch.isChecked():
@@ -870,7 +1028,8 @@ class MainWindow(QWidget):
                      "tol": self.tol.value(), "settle": self.settle.value()}
 
         cfg = {
-            "coords": {d: coords[d] for d in "123456789"},
+            "symbols": syms,
+            "coords": {s: coords[s] for s in syms},
             "digits": n,
             "digit_delay_ms": self.digit_delay.value(),
             "move_settle_ms": self.move_settle.value(),
