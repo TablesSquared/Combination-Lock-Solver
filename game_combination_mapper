@@ -1,0 +1,345 @@
+import os
+import sys
+import time
+import threading
+from itertools import product
+
+from PySide6.QtCore import Qt, QPoint, Signal, QObject
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtWidgets import (
+    QApplication, QWidget, QPushButton, QLabel, QLineEdit, QSpinBox,
+    QDoubleSpinBox, QVBoxLayout, QHBoxLayout, QListWidget, QMessageBox,
+    QCheckBox, QGroupBox
+)
+
+import pyautogui
+pyautogui.PAUSE = 0
+from pynput import keyboard
+
+# pip install pyautogui pynput
+
+
+class WorkerSignals(QObject):
+    progress = Signal(int, int, str)
+    finished = Signal()
+    stopped = Signal()
+
+
+class BruteWorker(threading.Thread):
+    def __init__(self, coords, digits, delay_ms, custom_codes, signals):
+        super().__init__(daemon=True)
+        self.coords = coords
+        self.digits = digits
+        self.delay = max(0.0, delay_ms / 1000.0)
+        self.custom_codes = custom_codes
+        self.signals = signals
+        self.stop_event = threading.Event()
+
+    def stop(self):
+        self.stop_event.set()
+
+    def click_code(self, code):
+        for digit in code:
+            if self.stop_event.is_set():
+                return False
+            x, y = self.coords[digit]
+            pyautogui.click(x, y)
+            if self.delay:
+                time.sleep(self.delay)
+        return True
+
+    def run(self):
+        seen = set()
+        ordered = []
+        for code in self.custom_codes:
+            if code and code not in seen:
+                seen.add(code)
+                ordered.append(code)
+
+        total = 9 ** self.digits
+        tested = 0
+
+        for code in ordered:
+            if not self.click_code(code):
+                self.signals.stopped.emit()
+                return
+            tested += 1
+            self.signals.progress.emit(tested, total, code)
+
+        for tup in product("123456789", repeat=self.digits):
+            code = "".join(tup)
+            if code in seen:
+                continue
+            if not self.click_code(code):
+                self.signals.stopped.emit()
+                return
+            tested += 1
+            self.signals.progress.emit(tested, total, code)
+
+        self.signals.finished.emit()
+
+
+class Overlay(QWidget):
+    def __init__(self, digit):
+        super().__init__()
+        self.digit = digit
+        self.setWindowFlags(
+            Qt.FramelessWindowHint |
+            Qt.WindowStaysOnTopHint |
+            Qt.Tool
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.resize(42, 42)
+        self.drag_offset = QPoint()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(QColor(220, 40, 40, 180))
+        p.setPen(QPen(Qt.white, 2))
+        p.drawEllipse(2, 2, 38, 38)
+        p.setPen(Qt.white)
+        p.setFont(QFont("Arial", 14, QFont.Bold))
+        p.drawText(self.rect(), Qt.AlignCenter, str(self.digit))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self.drag_offset)
+
+
+class MainWindow(QWidget):
+    run_sig = Signal()
+    stop_sig = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Game Combination Mapper")
+        self.overlays = {}
+        self.worker = None
+        self.signals = WorkerSignals()
+        self.signals.progress.connect(self.on_progress)
+        self.signals.finished.connect(self.on_finished)
+        self.signals.stopped.connect(self.on_stopped)
+
+        self.build_ui()
+
+        self.run_sig.connect(self.start)
+        self.stop_sig.connect(self.stop)
+        self.hotkeys = keyboard.GlobalHotKeys({
+            "<f6>": self.run_sig.emit,
+            "<f7>": self.stop_sig.emit,
+            "<f8>": lambda: os._exit(0),
+        })
+        self.hotkeys.start()
+
+    def build_ui(self):
+        root = QVBoxLayout(self)
+
+        info = QLabel(
+            "Map the game's 1–9 buttons by placing the numbered dots over them. "
+            "Then choose a code length and optionally add custom codes."
+        )
+        info.setWordWrap(True)
+        root.addWidget(info)
+
+        map_box = QGroupBox("Button mapping")
+        map_layout = QVBoxLayout(map_box)
+
+        row = QHBoxLayout()
+        self.map_button = QPushButton("Show / reset 1–9 overlays")
+        self.map_button.clicked.connect(self.show_overlays)
+        row.addWidget(self.map_button)
+
+        self.hide_button = QPushButton("Hide overlays")
+        self.hide_button.clicked.connect(self.hide_overlays)
+        row.addWidget(self.hide_button)
+        map_layout.addLayout(row)
+
+        root.addWidget(map_box)
+
+        cfg = QGroupBox("Brute-force settings")
+        cfg_layout = QVBoxLayout(cfg)
+
+        length_row = QHBoxLayout()
+        length_row.addWidget(QLabel("Combination length:"))
+        self.length = QSpinBox()
+        self.length.setRange(1, 9)
+        self.length.setValue(8)
+        self.length.valueChanged.connect(self.update_total)
+        length_row.addWidget(self.length)
+        cfg_layout.addLayout(length_row)
+
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel("Delay between button inputs (ms):"))
+        self.delay = QDoubleSpinBox()
+        self.delay.setRange(0, 5000)
+        self.delay.setDecimals(1)
+        self.delay.setValue(50)
+        speed_row.addWidget(self.delay)
+        cfg_layout.addLayout(speed_row)
+
+        root.addWidget(cfg)
+
+        custom_box = QGroupBox("Custom combinations (optional)")
+        custom_layout = QVBoxLayout(custom_box)
+
+        self.use_custom = QCheckBox("Test custom combinations first (unchecked = pure brute force)")
+        self.use_custom.setChecked(True)
+        custom_layout.addWidget(self.use_custom)
+
+        add_row = QHBoxLayout()
+        self.custom_input = QLineEdit()
+        self.custom_input.setPlaceholderText("e.g. 12345678")
+        add_row.addWidget(self.custom_input)
+
+        add_btn = QPushButton("Add")
+        add_btn.clicked.connect(self.add_code)
+        add_row.addWidget(add_btn)
+        custom_layout.addLayout(add_row)
+
+        self.custom_list = QListWidget()
+        custom_layout.addWidget(self.custom_list)
+
+        remove_btn = QPushButton("Remove selected")
+        remove_btn.clicked.connect(self.remove_code)
+        custom_layout.addWidget(remove_btn)
+
+        root.addWidget(custom_box)
+
+        stats = QGroupBox("Progress")
+        stats_layout = QVBoxLayout(stats)
+        self.progress_label = QLabel("Tested: 0")
+        self.current_label = QLabel("Current: —")
+        self.total_label = QLabel("Search space: —")
+        stats_layout.addWidget(self.progress_label)
+        stats_layout.addWidget(self.current_label)
+        stats_layout.addWidget(self.total_label)
+        root.addWidget(stats)
+
+        controls = QHBoxLayout()
+        self.start_btn = QPushButton("Run (F6)")
+        self.start_btn.clicked.connect(self.start)
+        controls.addWidget(self.start_btn)
+
+        self.stop_btn = QPushButton("Stop (F7)")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop)
+        controls.addWidget(self.stop_btn)
+
+        self.kill_btn = QPushButton("Kill (F8)")
+        self.kill_btn.clicked.connect(lambda: os._exit(0))
+        controls.addWidget(self.kill_btn)
+
+        root.addWidget(QLabel("Hotkeys: F6 run | F7 stop | F8 kill"))
+        root.addLayout(controls)
+
+        self.setMinimumWidth(460)
+        self.update_total()
+
+    def update_total(self):
+        n = self.length.value()
+        self.total_label.setText(f"Search space: {9 ** n:,} unique codes")
+
+    def show_overlays(self):
+        self.hide_overlays()
+        for digit in range(1, 10):
+            ov = Overlay(digit)
+            ov.move(100 + ((digit - 1) % 3) * 60, 100 + ((digit - 1) // 3) * 60)
+            ov.show()
+            self.overlays[digit] = ov
+
+    def hide_overlays(self):
+        for ov in self.overlays.values():
+            ov.close()
+        self.overlays.clear()
+
+    def add_code(self):
+        code = self.custom_input.text().strip()
+        if not code:
+            return
+        if not code.isdigit() or "0" in code:
+            QMessageBox.warning(self, "Invalid code", "Use digits 1–9 only.")
+            return
+        if len(code) != self.length.value():
+            QMessageBox.warning(
+                self, "Invalid length",
+                f"Code must contain exactly {self.length.value()} digits."
+            )
+            return
+        if self.custom_list.findItems(code, Qt.MatchExactly):
+            return
+        self.custom_list.addItem(code)
+        self.custom_input.clear()
+
+    def remove_code(self):
+        for item in self.custom_list.selectedItems():
+            self.custom_list.takeItem(self.custom_list.row(item))
+
+    def get_coords(self):
+        coords = {}
+        for digit, ov in self.overlays.items():
+            center = ov.geometry().center()
+            coords[str(digit)] = (center.x(), center.y())
+        return coords
+
+    def start(self):
+        if self.worker:
+            return
+        if len(self.overlays) != 9:
+            QMessageBox.warning(
+                self, "Map buttons first",
+                "Click 'Show / reset 1–9 overlays' and position every dot over its matching game button."
+            )
+            return
+
+        coords = self.get_coords()
+        n = self.length.value()
+        custom = []
+        if self.use_custom.isChecked():
+            custom = [self.custom_list.item(i).text() for i in range(self.custom_list.count())]
+
+        self.worker = BruteWorker(coords, n, self.delay.value(), custom, self.signals)
+        self.worker.start()
+
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+
+    def stop(self):
+        if self.worker:
+            self.worker.stop()
+        self.stop_btn.setEnabled(False)
+
+    def on_progress(self, tested, total, code):
+        self.progress_label.setText(
+            f"Tested: {tested:,} / {total:,} ({tested / total * 100:.6f}%)"
+        )
+        self.current_label.setText(f"Current: {code}")
+
+    def on_finished(self):
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.worker = None
+        QMessageBox.information(self, "Finished", "All configured combinations have been attempted.")
+
+    def on_stopped(self):
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.worker = None
+
+    def closeEvent(self, event):
+        self.hotkeys.stop()
+        if self.worker:
+            self.worker.stop()
+        self.hide_overlays()
+        super().closeEvent(event)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
